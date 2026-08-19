@@ -13,29 +13,28 @@ DEFAULT_CACHE = os.path.join(os.getcwd(), "downloads")
 
 CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config")
 CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
-COOKIE_FILE = os.path.join(CONFIG_DIR, "cookie.txt")
+_CONFIG_CACHE: dict | None = None
 
 
 def load_config() -> dict:
-    """读取 config/config.json；缺失时回退读取旧 cookie.txt"""
-    if os.path.exists(CONFIG_FILE):
-        with open(CONFIG_FILE) as f:
-            cfg = json.load(f)
-        cookie_obj = cfg.get("cookie")
-        if isinstance(cookie_obj, dict):  # 嵌套结构 {字段: 值}
-            cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_obj.items())
-        else:  # 兼容平铺字符串
-            cookie_str = str(cookie_obj)
-        return {"cookie": cookie_str, "output_dir": cfg.get("output_dir")}
-    if os.path.exists(COOKIE_FILE):  # 向后兼容旧 cookie.txt
-        with open(COOKIE_FILE) as f:
-            return {"cookie": f.read().strip(), "output_dir": None}
-    return {"cookie": "", "output_dir": None}
-
-
-CONFIG = load_config()
-DOUYIN_COOKIE = CONFIG["cookie"]
-CONFIG_OUTPUT_DIR = CONFIG["output_dir"]
+    """读取 config/config.json（不存在时给出复制模板的提示）；结果缓存复用"""
+    global _CONFIG_CACHE
+    if _CONFIG_CACHE is not None:
+        return _CONFIG_CACHE
+    if not os.path.exists(CONFIG_FILE):
+        raise FileNotFoundError(
+            "缺少 config/config.json — 请复制 config/config.example.json 为 config/config.json "
+            "并填入你的抖音 Cookie（douyin.com F12 → Application → Cookies）"
+        )
+    with open(CONFIG_FILE) as f:
+        cfg = json.load(f)
+    cookie_obj = cfg.get("cookie")
+    if isinstance(cookie_obj, dict):  # 嵌套结构 {字段: 值}
+        cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_obj.items())
+    else:  # 兼容平铺字符串
+        cookie_str = str(cookie_obj)
+    _CONFIG_CACHE = {"cookie": cookie_str, "output_dir": cfg.get("output_dir")}
+    return _CONFIG_CACHE
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
@@ -107,7 +106,8 @@ async def get_aweme_id(url: str, s: aiohttp.ClientSession) -> str:
 
 async def get_video_info(aweme_id: str, s: aiohttp.ClientSession) -> dict:
     """调抖音 API 获取视频元数据"""
-    if not DOUYIN_COOKIE:
+    cfg = load_config()
+    if not cfg["cookie"]:
         raise ValueError(
             "Cookie 缺失 — 请复制 config/config.example.json 为 config/config.json "
             "并从浏览器 (douyin.com F12 → Application → Cookies) 填入各字段"
@@ -117,7 +117,7 @@ async def get_video_info(aweme_id: str, s: aiohttp.ClientSession) -> dict:
     headers = {
         "User-Agent": UA,
         "Referer": "https://www.douyin.com/",
-        "Cookie": DOUYIN_COOKIE,
+        "Cookie": load_config()["cookie"],
     }
     async with s.get(api_url, headers=headers, timeout=15) as resp:
         if resp.status != 200:
@@ -236,10 +236,15 @@ async def main():
         raw = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
 
     # 确定下载目录：命令行 > 环境变量 > config.json > 默认
+    # 配置缺失时(FileNotFoundError)跳过, 留给后续 API 调用处报友好提示
+    try:
+        cfg_output_dir = load_config()["output_dir"]
+    except FileNotFoundError:
+        cfg_output_dir = None
     cache_dir = (
         args.output
         or os.environ.get("DOUYIN_OUTPUT_DIR")
-        or CONFIG_OUTPUT_DIR
+        or cfg_output_dir
         or DEFAULT_CACHE
     )
     os.makedirs(cache_dir, exist_ok=True)

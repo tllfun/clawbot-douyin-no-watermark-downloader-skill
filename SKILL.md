@@ -81,7 +81,6 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - `scripts/douyin_download.py` — 核心解析+下载脚本
 - `config/config.json` — 配置：嵌套 cookie 对象 + output_dir（**不进 git**，勿提交；从 example 复制）
 - `config/config.example.json` — 配置模板（**进 git**）：cp 一份改为 config.json 填入真实 Cookie 即可用
-- `config/cookie.txt` — 旧版 Cookie 配置文件（向后兼容，config.json 缺失时回退读取）
 - `references/douyin-2026-08-findings.md` — 完整实测记录（hellotik 逆向细节、各 API 返回原文、时间线、方案对比表）
 - `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；**P1/P2 已在 v1.3.0/v1.4.0 全部修复**
 
@@ -131,13 +130,19 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 
 ## Changelog
 
+### v1.4.1 (2026-08-20) — 移除向后兼容
+
+- **删除 cookie.txt / cookie.template.txt**：未发布过无旧用户，不留兼容包袱；模板统一用 config/config.example.json（占位值入库）
+- **load_config 惰性加载**：改为用到才读配置（缓存复用），`--help` 不再因缺配置失败；配置缺失时报错提示复制 example 模板
+- **.gitignore 精简**：仅排除 config/config.json（真实凭据）与 *.bak
+
 ### v1.4.0 (2026-08-20) — 配置迁移 + 重试/下载校验精细化
 
 - **配置迁移**：平铺 cookie.txt → `config/config.json` 嵌套结构（cookie 对象 + output_dir），标准库 json 解析零依赖
 - **P1 重试精细化**：`retry_async` 新增 `retryable` 谓词；`is_retryable_http` 只对 5xx/网络异常重试，4xx 立即失败（重试无意义且加重风控）；`get_aweme_id` 缺失重试已补齐
 - **API 报错分类**：419 Cookie 过期 / 403 风控 / 401 未授权 / 404 已删除，各自明确提示
 - **P2 下载校验加严**：响应头 Content-Length 预校验 + 实际大小 vs Content-Length 对比（防断流）+ 100KB 最小大小阈值（min_size 可调，gif/webp 豁免）
-- **安全**：新增 .gitignore 排除 config.json/cookie.txt/*.bak，凭据绝不入库
+- **安全**：新增 .gitignore 排除 config.json/*.bak，凭据绝不入库
 
 ### v1.3.0 (2026-08-19) — 代码健壮性修复
 

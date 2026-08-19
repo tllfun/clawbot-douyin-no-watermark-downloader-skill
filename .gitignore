@@ -1,6 +1,5 @@
 # 敏感文件：真实 Cookie / 配置，绝不入库
 config/config.json
-config/cookie.txt
 
 # 备份文件
 *.bak
