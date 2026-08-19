@@ -40,19 +40,40 @@ CONFIG_OUTPUT_DIR = CONFIG["output_dir"]
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
 
-async def retry_async(fn, max_retries=2, base_delay=1):
-    """指数退避重试函数"""
+async def retry_async(fn, max_retries=2, base_delay=1, retryable=None, ctx=""):
+    """指数退避重试函数
+
+    retryable: 可选谓词函数, 接收异常返回 True=可重试 / False=直接抛出
+    """
     last_exc = Exception("retry_async 未执行任何尝试")  # fallback
     for attempt in range(max_retries + 1):
         try:
             return await fn()
         except Exception as e:
             last_exc = e
+            # 判定是否值得重试: 未指定谓词时默认全部重试
+            if retryable is not None and not retryable(e):
+                raise
             if attempt < max_retries:
                 delay = base_delay * (2 ** attempt)
-                print(f"⚠️ 重试 ({attempt+1}/{max_retries}): {e} 等待 {delay}s...", flush=True)
+                print(f"⚠️ 重试 ({attempt+1}/{max_retries}){ctx}: {e} 等待 {delay}s...", flush=True)
                 await asyncio.sleep(delay)
     raise last_exc
+
+
+def is_retryable_http(e: Exception) -> bool:
+    """HTTP 类错误是否值得重试: 5xx/网络异常重试, 4xx 直接失败"""
+    msg = str(e)
+    # 网络层异常 (aiohttp.ClientError / timeout) 可重试
+    if isinstance(e, (aiohttp.ClientError, asyncio.TimeoutError)):
+        return True
+    # 显式 HTTP 状态码: 只重试 5xx
+    import re as _re
+    m = _re.search(r"HTTP (\d{3})", msg)
+    if m:
+        return int(m.group(1)) >= 500
+    # 其他业务异常不重试, 直接上抛
+    return False
 
 
 def extract_url(text: str) -> str | None:
@@ -97,7 +118,14 @@ async def get_video_info(aweme_id: str, s: aiohttp.ClientSession) -> dict:
     }
     async with s.get(api_url, headers=headers, timeout=15) as resp:
         if resp.status != 200:
-            raise ValueError(f"抖音 API 返回 HTTP {resp.status}（期望 200），Cookie 可能已失效")
+            hints = {
+                419: "Cookie 已过期 — 打开浏览器重新访问 douyin.com 复制新 Cookie 到 config/config.json",
+                403: "触发风控 — 检查 Cookie 是否完整，或稍后再试",
+                401: "未授权 — Cookie 字段缺失或无效",
+                404: "视频不存在或已删除",
+            }
+            hint = hints.get(resp.status, "")
+            raise ValueError(f"抖音 API 返回 HTTP {resp.status}（期望 200）{hint}".strip())
         raw = await resp.text()
         data = json.loads(raw)
     detail = data.get("aweme_detail")
@@ -136,8 +164,12 @@ def extract_play_url(detail: dict) -> str:
     return url_list[0].replace("http://", "https://")
 
 
-async def download_video(url: str, path: str, s: aiohttp.ClientSession) -> int:
-    """下载视频，加 Referer 防盗链"""
+async def download_video(url: str, path: str, s: aiohttp.ClientSession, min_size: int = 100 * 1024) -> int:
+    """下载视频，加 Referer 防盗链；校验响应头 Content-Length 与最小大小
+
+    min_size: 最小可接受字节数(默认 100KB)。抖音视频通常 >100KB，
+              CDN 反爬返回的错误页/占位文件远小于此，可提前识别。
+    """
     headers = {
         "User-Agent": UA,
         "Referer": "https://www.douyin.com/",
@@ -145,6 +177,10 @@ async def download_video(url: str, path: str, s: aiohttp.ClientSession) -> int:
     async with s.get(url, headers=headers, timeout=aiohttp.ClientTimeout(total=180)) as resp:
         if resp.status != 200:
             raise Exception(f"下载失败 HTTP {resp.status}")
+        # 预校验: 响应头声明的大小
+        content_length = resp.content_length  # 可能为 None(分块传输)
+        if content_length is not None and content_length < min_size:
+            raise Exception(f"下载文件过小 ({content_length} 字节 < {min_size})，CDN 可能返回了错误页")
         with open(path, "wb") as f:
             while True:
                 chunk = await resp.content.read(8192)
@@ -155,6 +191,14 @@ async def download_video(url: str, path: str, s: aiohttp.ClientSession) -> int:
         if size == 0:
             os.remove(path)
             raise Exception("下载文件为空，已删除")
+        # 校验实际大小 >= 最小阈值（防 CDN 返回短内容）
+        if size < min_size and not (path.endswith(".gif") or path.endswith(".webp")):
+            os.remove(path)
+            raise Exception(f"下载文件过小 ({size} 字节)，疑似错误页，已删除")
+        # 实际下载量与响应头声明量对比（防中途断流）
+        if content_length is not None and size < content_length:
+            os.remove(path)
+            raise Exception(f"下载不完整 ({size}/{content_length} 字节)，已删除")
         # 验证 MP4 文件头（ftyp box 位于字节 4-7）
         with open(path, "rb") as f:
             header = f.read(8)
@@ -206,12 +250,14 @@ async def main():
 
     try:
         async with aiohttp.ClientSession() as s:
-            aweme_id = await get_aweme_id(url, s)
+            async def _get_id():
+                return await get_aweme_id(url, s)
+            aweme_id = await retry_async(_get_id, retryable=is_retryable_http, ctx=" [短链解析]")
             print(f"📌 视频ID: {aweme_id}", flush=True)
 
             async def _fetch_info():
                 return await get_video_info(aweme_id, s)
-            detail = await retry_async(_fetch_info)
+            detail = await retry_async(_fetch_info, retryable=is_retryable_http, ctx=" [API]")
             author = detail.get("author", {}).get("nickname", "unknown")
             desc = detail.get("desc", "")[:50]
             print(f"👤 作者: {author}", flush=True)
@@ -226,7 +272,7 @@ async def main():
             async def _download():
                 return await download_video(video_url, path, s)
             print("⬇️ 正在下载...", flush=True)
-            size = await retry_async(_download)
+            size = await retry_async(_download, retryable=is_retryable_http, ctx=" [下载]")
             size_mb = size / 1024 / 1024
             print(f"✅ 下载完成: {path} ({size_mb:.1f} MB)", flush=True)
 
