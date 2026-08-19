@@ -79,17 +79,18 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 ## 脚本
 
 - `scripts/douyin_download.py` — 核心解析+下载脚本
-- `config/cookie.txt` — 抖音 Cookie 配置（**不进 git**，凭据不入版本库）
+- `config/config.json` — 配置：嵌套 cookie 对象 + output_dir（**不进 git**，凭据不入版本库）
+- `config/cookie.txt` — 旧版 Cookie 配置文件（向后兼容，config.json 缺失时回退读取）
 - `references/douyin-2026-08-findings.md` — 完整实测记录（hellotik 逆向细节、各 API 返回原文、时间线、方案对比表）
-- `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；**P1/P2 已在 v1.3.0 全部修复**
+- `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；**P1/P2 已在 v1.3.0/v1.4.0 全部修复**
 
 ## 依赖清单
 
 | 依赖 | 类型 | 说明 |
 |---|---|---|
-| Python 3.10+ | 运行时 | 用了 PEP 604 联合类型语法（`str | None`） |
+| Python 3.10+ | 运行时 | 用了 PEP 604 联合类型语法（`str \| None`） |
 | `aiohttp` | pip 包 | 需手动安装：`pip install aiohttp` |
-| `config/cookie.txt` | 配置 | 关键 Cookie 字段：__ac_nonce / __ac_signature / s_v_web_id / ttwid / passport_csrf_token |
+| `config/config.json` | 配置 | 嵌套 cookie 对象（__ac_nonce / __ac_signature / s_v_web_id / ttwid / passport_csrf_token）+ output_dir |
 | 抖音 CDN 防盗链 | 外部 | 脚本已通过 Referer 头处理 |
 
 ## Cookie 获取方式
@@ -97,7 +98,7 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 1. 手机/电脑浏览器打开 `https://www.douyin.com/`
 2. F12 开发者工具 → Application → Cookies → `douyin.com`
 3. 复制关键字段：`__ac_nonce`、`__ac_signature`、`s_v_web_id`、`ttwid`、`passport_csrf_token`
-4. 填入 `config/cookie.txt`，分号连接成一行
+4. 填入 `config/config.json` 的 `cookie` 对象中（每个字段一个键值对）
 
 ### Cookie 维护
 
@@ -127,6 +128,14 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - 同一视频重复下载已自动追加时间戳避免冲突；如仍需强制覆盖，可先手动删旧文件
 
 ## Changelog
+
+### v1.4.0 (2026-08-20) — 配置迁移 + 重试/下载校验精细化
+
+- **配置迁移**：平铺 cookie.txt → `config/config.json` 嵌套结构（cookie 对象 + output_dir），标准库 json 解析零依赖
+- **P1 重试精细化**：`retry_async` 新增 `retryable` 谓词；`is_retryable_http` 只对 5xx/网络异常重试，4xx 立即失败（重试无意义且加重风控）；`get_aweme_id` 缺失重试已补齐
+- **API 报错分类**：419 Cookie 过期 / 403 风控 / 401 未授权 / 404 已删除，各自明确提示
+- **P2 下载校验加严**：响应头 Content-Length 预校验 + 实际大小 vs Content-Length 对比（防断流）+ 100KB 最小大小阈值（min_size 可调，gif/webp 豁免）
+- **安全**：新增 .gitignore 排除 config.json/cookie.txt/*.bak，凭据绝不入库
 
 ### v1.3.0 (2026-08-19) — 代码健壮性修复
 
@@ -161,3 +170,7 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - 当前仅支持公开视频，不支持私密/关注可见视频
 - 平台适配依赖：发送文件需复制到对应平台的 allowlist 目录（如 Hermes 微信 iLink 需 `~/.hermes/cache/images/`）
 - 微信 iLink 视频大小限制未完全明确，超 20MB 建议压缩
+
+## 待办 (TODO)
+
+- [ ] **ffprobe 解码校验**：目前下载校验靠 Content-Length 对比 + ftyp 文件头 + 100KB 最小大小阈值。CDN 若返回带合法 ftyp 头的占位假视频（几 KB 打不开的死视频），现有校验无法识别。最严做法是下载后调 `ffprobe`（`ffprobe -v error -show_entries format=duration -of csv`）验证真能解码。代价：引入外部二进制依赖，且每次下载多一次子进程调用。等有需求场景再实现。
