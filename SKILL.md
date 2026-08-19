@@ -1,7 +1,7 @@
 ---
 name: douyin-download
 description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video and send it back via MEDIA."
-version: 1.2.0
+version: 1.3.0
 author: user
 platforms: [linux]
 metadata:
@@ -81,13 +81,13 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - `scripts/douyin_download.py` — 核心解析+下载脚本
 - `config/cookie.txt` — 抖音 Cookie 配置（**不进 git**，凭据不入版本库）
 - `references/douyin-2026-08-findings.md` — 完整实测记录（hellotik 逆向细节、各 API 返回原文、时间线、方案对比表）
-- `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；修复需用户确认
+- `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；**P1/P2 已在 v1.3.0 全部修复**
 
 ## 依赖清单
 
 | 依赖 | 类型 | 说明 |
 |---|---|---|
-| Python 3.8+ | 运行时 | |
+| Python 3.10+ | 运行时 | 用了 PEP 604 联合类型语法（`str | None`） |
 | `aiohttp` | pip 包 | 需手动安装：`pip install aiohttp` |
 | `config/cookie.txt` | 配置 | 关键 Cookie 字段：__ac_nonce / __ac_signature / s_v_web_id / ttwid / passport_csrf_token |
 | 抖音 CDN 防盗链 | 外部 | 脚本已通过 Referer 头处理 |
@@ -124,7 +124,36 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - 用户提供 Cookie 时：只需要 ttwid/msToken 等匿名值，**不要向用户索要登录态凭证**（sessionid 等），隐私边界
 - 免费站逆向：Next.js 站的 API 端点藏在 JS chunk 里（`fetch("/api/parse")` 之类），但通常有 ticket 校验；反制成本高，别投入太多
 - 微信 iLink 视频发送限制未完全实测（6.3MB 能发但用户未确认收到）；>20MB 建议用 ffmpeg 压 720p/crf28
-- 同一视频重复下载会生成同名文件：iLink 按文件名去重，重发时需改名（脚本暂未自动加时间戳，见 references/douyin-script-review-2026-08.md P1-4）
+- 同一视频重复下载已自动追加时间戳避免冲突；如仍需强制覆盖，可先手动删旧文件
+
+## Changelog
+
+### v1.3.0 (2026-08-19) — 代码健壮性修复
+
+- **P1-1** HTTP 状态码检查：`get_video_info` 先查 `resp.status`，非 200 给出明确报错
+- **P1-2** 全流程重试：`get_video_info` 和 `download_video` 加指数退避重试（最多 2 次）
+- **P1-3** 下载内容校验：检查文件大小 > 0 + MP4 文件头（ftyp box），无效文件自动删除
+- **P1-4** 文件名冲突：已存在文件自动追加时间戳，避免 iLink 去重问题
+- **P1-5** Cookie 前置校验：调 API 前检查空 Cookie，提前提示用户更新
+- **P2-6** 修正 Python 版本声明：3.8+ → 3.10+
+- **P2-7** 修正 docstring：删除"requests"（实际只依赖 aiohttp）
+- **P2-8** 重定向放宽：条件改为 3xx（含 301/303）
+- **P2-9** bit_rate 取最高码率：`url_list[-1]` 取最后一条（CDN 降序排列）
+- **P2-10** 复用 ClientSession：`main()` 中创建一次，传入各函数
+- **P2-12** 新增 `config/cookie.template.txt` 占位模板
+
+### v1.2.0 (2026-08-19) — 合并 media 版知识
+
+- 合并 `media/douyin-video-download` 独有知识入 SKILL.md
+- 新增：核心原理 4 条、2026-08 反爬实测现状表、Pitfalls 10 条、ttwid 自动获取说明
+- 迁移 references 文件到顶层
+- 删除废弃 media skill
+
+### v1.1.0 — 初始版本
+
+- 单文件 async 全流程：解析短链 → 调 API → 选链 → 下载
+- 支持短链/长链/iesdouyin 多种链接格式
+- 流式写盘，2GB 内存友好
 
 ## 已知限制
 
