@@ -1,0 +1,10 @@
+{
+  "cookie": {
+    "__ac_nonce": "REPLACE_WITH_YOUR_COOKIE_VALUE",
+    "__ac_signature": "REPLACE_WITH_YOUR_COOKIE_VALUE",
+    "s_v_web_id": "REPLACE_WITH_YOUR_COOKIE_VALUE",
+    "ttwid": "REPLACE_WITH_YOUR_COOKIE_VALUE",
+    "passport_csrf_token": "REPLACE_WITH_YOUR_COOKIE_VALUE"
+  },
+  "output_dir": "./downloads"
+}

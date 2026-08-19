@@ -79,7 +79,8 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 ## 脚本
 
 - `scripts/douyin_download.py` — 核心解析+下载脚本
-- `config/config.json` — 配置：嵌套 cookie 对象 + output_dir（**不进 git**，凭据不入版本库）
+- `config/config.json` — 配置：嵌套 cookie 对象 + output_dir（**不进 git**，勿提交；从 example 复制）
+- `config/config.example.json` — 配置模板（**进 git**）：cp 一份改为 config.json 填入真实 Cookie 即可用
 - `config/cookie.txt` — 旧版 Cookie 配置文件（向后兼容，config.json 缺失时回退读取）
 - `references/douyin-2026-08-findings.md` — 完整实测记录（hellotik 逆向细节、各 API 返回原文、时间线、方案对比表）
 - `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；**P1/P2 已在 v1.3.0/v1.4.0 全部修复**
@@ -98,7 +99,8 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 1. 手机/电脑浏览器打开 `https://www.douyin.com/`
 2. F12 开发者工具 → Application → Cookies → `douyin.com`
 3. 复制关键字段：`__ac_nonce`、`__ac_signature`、`s_v_web_id`、`ttwid`、`passport_csrf_token`
-4. 填入 `config/config.json` 的 `cookie` 对象中（每个字段一个键值对）
+4. `cp config/config.example.json config/config.json`（首次使用）
+5. 把各字段填入 `config/config.json` 的 `cookie` 对象中（每个字段一个键值对）
 
 ### Cookie 维护
 

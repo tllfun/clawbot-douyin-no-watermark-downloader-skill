@@ -108,7 +108,10 @@ async def get_aweme_id(url: str, s: aiohttp.ClientSession) -> str:
 async def get_video_info(aweme_id: str, s: aiohttp.ClientSession) -> dict:
     """调抖音 API 获取视频元数据"""
     if not DOUYIN_COOKIE:
-        raise ValueError("Cookie 缺失，请更新 config/cookie.txt（从浏览器复制 douyin.com 的 Cookie）")
+        raise ValueError(
+            "Cookie 缺失 — 请复制 config/config.example.json 为 config/config.json "
+            "并从浏览器 (douyin.com F12 → Application → Cookies) 填入各字段"
+        )
 
     api_url = f"https://www.douyin.com/aweme/v1/web/aweme/detail/?device_platform=webapp&aid=6383&aweme_id={aweme_id}"
     headers = {
