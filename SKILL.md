@@ -138,7 +138,7 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - **P2-6** 修正 Python 版本声明：3.8+ → 3.10+
 - **P2-7** 修正 docstring：删除"requests"（实际只依赖 aiohttp）
 - **P2-8** 重定向放宽：条件改为 3xx（含 301/303）
-- **P2-9** bit_rate 取最高码率：`url_list[-1]` 取最后一条（CDN 降序排列）
+- **P2-9** bit_rate 取最高码率：备用分支按 `bit_rate` 字段取最大值的 item（不再取第一条）
 - **P2-10** 复用 ClientSession：`main()` 中创建一次，传入各函数
 - **P2-12** 新增 `config/cookie.template.txt` 占位模板
 

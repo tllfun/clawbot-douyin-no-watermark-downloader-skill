@@ -103,15 +103,19 @@ def extract_play_url(detail: dict) -> str:
                     url_list = ul
                     break
             elif isinstance(addr, list):
-                for item in addr:
-                    ul = item.get("play_addr", {}).get("url_list", [])
-                    if ul:
-                        url_list = ul
-                        break
+                # bit_rate 数组：选码率最高的 item（每个 item 有 bit_rate 数字字段）
+                items = [
+                    it for it in addr
+                    if isinstance(it, dict) and it.get("play_addr", {}).get("url_list")
+                ]
+                if items:
+                    best = max(items, key=lambda it: it.get("bit_rate", 0) or 0)
+                    url_list = best["play_addr"]["url_list"]
+                    break
     if not url_list:
         raise ValueError("未找到任何视频直链")
-    # url_list 最后一条通常是最高码率（CDN 按分辨率降序排列）
-    return url_list[-1].replace("http://", "https://")
+    # url_list 为同一文件的 CDN 镜像（码率相同），任取一条
+    return url_list[0].replace("http://", "https://")
 
 
 async def download_video(url: str, path: str, s: aiohttp.ClientSession) -> int:
