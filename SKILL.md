@@ -19,6 +19,29 @@ metadata:
 - `https://www.douyin.com/video/xxxxx`
 - `https://www.iesdouyin.com/share/video/xxx/`
 
+## 背景：原理与反爬现状（2026-08 实测）
+
+### 核心原理
+
+1. 分享短链 → HTTP 302 → `https://www.iesdouyin.com/share/video/{aweme_id}/?...`（aweme_id 从 Location 提取）
+2. 视频元数据里**同时存在**无水印直链（`play_addr.url_list`）与水印直链（`download_addr`），指向不同 CDN 文件
+3. "去水印" = 取对 play_addr 直链下载，**不需要转码/不需要算法处理**
+4. Web API：`/aweme/v1/web/aweme/detail/?aweme_id=...` 返回完整元数据，需要 Cookie
+
+### 2026-08 实测反爬现状（curl 逐条验证过）
+
+| 路径 | 结果 |
+|---|---|
+| 分享页 SSR 直取 | ❌ 数据抽空：`window._ROUTER_DATA` 里 `video_layout: null`，元数据要 JS 执行后才拉取 |
+| Web API 无签名直调 | ❌ 返回 `blocked` |
+| 云 IP（数据中心）访问 douyin.com | ⚠️ 200 但**不种任何 cookie**（连匿名 ttwid 都拿不到） |
+| hellotik.app `/api/parse` | ❌ `MISSING_TICKET` + `securityDialog: true`（每次页面加载生成安全票据，绕过页面直调必拒） |
+| tikwm.com 免费 API | ❌ Cloudflare 403（Attention Required） |
+| api.douyin.wtf（Evil0ctal 在线演示） | ❌ 空响应（不可靠） |
+| **带真实浏览器 Cookie 直调 Web API** | ✅ **本 skill 当前方案**（无需 a_bogus 签名） |
+
+**结论**：2026 年抖音已封死"数据中心 IP + 无状态脚本"这条路。免费在线解析站都能用，但都有 ticket/扫码/CF 反制，不适合自动化复用。
+
 ## 步骤
 
 ### 1. 解析并下载
@@ -56,7 +79,9 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 ## 脚本
 
 - `scripts/douyin_download.py` — 核心解析+下载脚本
-- `config/cookie.txt` — 抖音 Cookie 配置
+- `config/cookie.txt` — 抖音 Cookie 配置（**不进 git**，凭据不入版本库）
+- `references/douyin-2026-08-findings.md` — 完整实测记录（hellotik 逆向细节、各 API 返回原文、时间线、方案对比表）
+- `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；修复需用户确认
 
 ## 依赖清单
 
@@ -74,12 +99,32 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 3. 复制关键字段：`__ac_nonce`、`__ac_signature`、`s_v_web_id`、`ttwid`、`passport_csrf_token`
 4. 填入 `config/cookie.txt`，分号连接成一行
 
+### Cookie 维护
+
+- **ttwid**：可程序化自动获取（调 `ttwid.bytedance.com` 注册接口，`Max-Age=31536000` 即 1 年有效）
+- **s_v_web_id / __ac_nonce / __ac_signature**：必须从浏览器获取（数据中心 IP 无法自动获取）
+- 失效时用户只需重新复制一次（频率：数周~数月，取决于风控强度）
+- 建议用 cron 定期测试 API 返回，发现失效时提示用户
+
 ## 与 Evil0ctal/Douyin_TikTok_Download_API 的关系
 
 本 skill 没有启动完整的项目，但**使用了它的核心能力**：
 - `pip install douyin-tiktok-scraper` 可选安装（该库内置 a_bogus 签名算法和 msToken 生成）
 - 当前脚本未直接依赖该库，因为实测发现带上 Cookie 后不需要 a_bogus 签名也能调通 API
 - 如果抖音风控升级（必须签名才能过），可以随时改一行代码接回库的签名算法，不需要重新部署
+
+## Pitfalls（实测经验）
+
+- 短链重定向用**移动端 UA**（如 iPhone Safari UA）更稳；桌面 UA 可能得到不同跳转
+- 短码含连字符（如 `ogbfp4Jj_H8`），提取正则必须是 `[\w-]+` 而非 `[\w]+`
+- aweme_id 从 302 Location 的 `/share/video/{id}/` 提取（正则 `share/video/(\d+)`）
+- **MEDIA 发送要求文件在 `~/.hermes/cache/images/` 目录下**（iLink allowlist）；不要用 `videos/` 目录
+- 抖音 CDN 防盗链：下载请求必须带 `Referer: https://www.douyin.com/`，否则 403
+- **先 curl 验证当前反爬状态再动手**——抖音风控随版本升级，方案可能在数月后失效
+- 用户提供 Cookie 时：只需要 ttwid/msToken 等匿名值，**不要向用户索要登录态凭证**（sessionid 等），隐私边界
+- 免费站逆向：Next.js 站的 API 端点藏在 JS chunk 里（`fetch("/api/parse")` 之类），但通常有 ticket 校验；反制成本高，别投入太多
+- 微信 iLink 视频发送限制未完全实测（6.3MB 能发但用户未确认收到）；>20MB 建议用 ffmpeg 压 720p/crf28
+- 同一视频重复下载会生成同名文件：iLink 按文件名去重，重发时需改名（脚本暂未自动加时间戳，见 references/douyin-script-review-2026-08.md P1-4）
 
 ## 已知限制
 
