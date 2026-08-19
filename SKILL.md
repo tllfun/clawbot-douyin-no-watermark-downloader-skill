@@ -1,7 +1,7 @@
 ---
 name: douyin-download
 description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video and send it back via MEDIA."
-version: 1.1.0
+version: 1.2.0
 author: user
 platforms: [linux]
 metadata:
