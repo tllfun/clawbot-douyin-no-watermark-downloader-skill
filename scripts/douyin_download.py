@@ -8,16 +8,34 @@ import asyncio, json, os, re, sys, html, time
 import aiohttp
 
 # ====== 配置 ======
-# 下载目录：优先级 命令行 --output > 环境变量 DOUYIN_OUTPUT_DIR > 默认 ./downloads
+# 下载目录：优先级 命令行 --output > 环境变量 DOUYIN_OUTPUT_DIR > config.json > 默认 ./downloads
 DEFAULT_CACHE = os.path.join(os.getcwd(), "downloads")
 
-# 从 config/cookie.txt 读取 Cookie
-COOKIE_FILE = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config", "cookie.txt")
-if os.path.exists(COOKIE_FILE):
-    with open(COOKIE_FILE) as f:
-        DOUYIN_COOKIE = f.read().strip()
-else:
-    DOUYIN_COOKIE = ""
+CONFIG_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "config")
+CONFIG_FILE = os.path.join(CONFIG_DIR, "config.json")
+COOKIE_FILE = os.path.join(CONFIG_DIR, "cookie.txt")
+
+
+def load_config() -> dict:
+    """读取 config/config.json；缺失时回退读取旧 cookie.txt"""
+    if os.path.exists(CONFIG_FILE):
+        with open(CONFIG_FILE) as f:
+            cfg = json.load(f)
+        cookie_obj = cfg.get("cookie")
+        if isinstance(cookie_obj, dict):  # 嵌套结构 {字段: 值}
+            cookie_str = "; ".join(f"{k}={v}" for k, v in cookie_obj.items())
+        else:  # 兼容平铺字符串
+            cookie_str = str(cookie_obj)
+        return {"cookie": cookie_str, "output_dir": cfg.get("output_dir")}
+    if os.path.exists(COOKIE_FILE):  # 向后兼容旧 cookie.txt
+        with open(COOKIE_FILE) as f:
+            return {"cookie": f.read().strip(), "output_dir": None}
+    return {"cookie": "", "output_dir": None}
+
+
+CONFIG = load_config()
+DOUYIN_COOKIE = CONFIG["cookie"]
+CONFIG_OUTPUT_DIR = CONFIG["output_dir"]
 
 UA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 
@@ -170,10 +188,11 @@ async def main():
     if not raw:
         raw = sys.stdin.read().strip() if not sys.stdin.isatty() else ""
 
-    # 确定下载目录
+    # 确定下载目录：命令行 > 环境变量 > config.json > 默认
     cache_dir = (
         args.output
         or os.environ.get("DOUYIN_OUTPUT_DIR")
+        or CONFIG_OUTPUT_DIR
         or DEFAULT_CACHE
     )
     os.makedirs(cache_dir, exist_ok=True)
