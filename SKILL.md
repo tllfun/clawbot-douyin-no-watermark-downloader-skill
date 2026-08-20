@@ -1,5 +1,5 @@
 ---
-name: douyin-download
+name: clawbot-douyin-no-watermark-downloader-skill
 description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video and send it back via MEDIA."
 version: 1.3.0
 author: user
