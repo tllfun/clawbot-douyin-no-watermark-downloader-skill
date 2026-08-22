@@ -1,7 +1,7 @@
 ---
 name: clawbot-douyin-no-watermark-downloader-skill
 description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video/image (图集/实况图) and send back via MEDIA."
-version: 2.2.0
+version: 2.3.0
 author: user
 platforms: [linux]
 metadata:
@@ -108,6 +108,8 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 |---|---|---|
 | Python 3.10+ | 运行时 | 用了 PEP 604 联合类型语法（`str \| None`） |
 | `aiohttp` | pip 包 | 需手动安装：`pip install aiohttp` |
+| `douyin-tiktok-scraper` | pip 包 | **v2.3.0+ 用户主页作品列表需要**（内置 X-Bogus.js 签名）；运行时从 site-packages 读取 JS，不复制进仓库 |
+| Node.js | 运行时 | execjs 编译 X-Bogus.js 需要（`which node` 验证） |
 | `config/config.json` | 配置 | 嵌套 cookie 对象（__ac_nonce / __ac_signature / s_v_web_id / ttwid / passport_csrf_token）+ output_dir |
 | 抖音 CDN 防盗链 | 外部 | 脚本已通过 Referer 头处理 |
 
@@ -152,6 +154,14 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - 同一视频重复下载已自动追加时间戳避免冲突；如仍需强制覆盖，可先手动删旧文件
 
 ## Changelog
+
+### v2.3.0 (2026-08-22) — 作品列表获取（X-Bogus 签名）
+
+- **新增作品列表**：用户主页链接现在输出最近作品清单（标题/类型/发布时间/点赞/评论/收藏/分享/直链），`get_user_posts` 分页拉取 `aweme/v1/web/aweme/post/`（max_cursor 翻页 + 0.5s 节流）
+- **X-Bogus 签名**：`sign_url` 用 douyin-tiktok-scraper 库内置 X-Bogus.js 生成签名（execjs+Node 编译，惰性初始化缓存复用）；**JS 不复制进 git 仓库**（public），运行时从 site-packages 读取，未装库时给清晰提示
+- **实测**：`aweme/post` 无签名返回 200 空响应 / H5 老接口 shark_fail(11110)；签名后 status_code=0 正常返回
+- **容错**：作品列表失败（如签名失效）不影响主页信息输出，仅打印 ⚠️
+- **新依赖**：`douyin-tiktok-scraper`（含 X-Bogus.js）+ Node.js 运行时（execjs 依赖）
 
 ### v2.2.0 (2026-08-22) — 用户主页信息获取
 
