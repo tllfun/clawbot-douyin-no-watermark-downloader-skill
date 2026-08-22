@@ -79,9 +79,9 @@ def extract_url(text: str) -> str | None:
     """从文本中提取抖音链接"""
     for p in [
         r'https?://v\.douyin\.com/[\w-]+',
-        r'https?://www\.douyin\.com/video/\d+',
-        r'https?://www\.iesdouyin\.com/share/video/\d+',
-        r'https?://www\.douyin\.com/share/video/\d+',
+        r'https?://www\.douyin\.com/(?:video|note)/\d+',
+        r'https?://www\.iesdouyin\.com/share/(?:video|note)/\d+',
+        r'https?://www\.douyin\.com/share/(?:video|note)/\d+',
     ]:
         m = re.search(p, text)
         if m:
@@ -90,7 +90,7 @@ def extract_url(text: str) -> str | None:
 
 
 async def get_aweme_id(url: str, s: aiohttp.ClientSession) -> str:
-    """短链重定向，提取 aweme_id"""
+    """短链重定向，提取 aweme_id（视频 /video/ 与图集 /note/ 均支持）"""
     async with s.get(url, headers={"User-Agent": UA}, allow_redirects=False, timeout=10) as resp:
         if 300 <= resp.status < 400 and "Location" in resp.headers:
             location = resp.headers["Location"]
@@ -98,7 +98,7 @@ async def get_aweme_id(url: str, s: aiohttp.ClientSession) -> str:
             # 兜底：跟随重定向获取最终 URL
             async with s.get(url, headers={"User-Agent": UA}, timeout=10) as r2:
                 location = str(r2.url)
-    m = re.search(r'/video/(\d+)', location)
+    m = re.search(r'/(?:video|note|slides)/(\d+)', location)
     if m:
         return m.group(1)
     raise ValueError(f"无法提取 aweme_id，location: {location}")
@@ -167,11 +167,126 @@ def extract_play_url(detail: dict) -> str:
     return url_list[0].replace("http://", "https://")
 
 
-async def download_video(url: str, path: str, s: aiohttp.ClientSession, min_size: int = 100 * 1024) -> int:
-    """下载视频，加 Referer 防盗链；校验响应头 Content-Length 与最小大小
+def detect_media_type(detail: dict) -> str:
+    """判定作品类型: 'video'（视频）或 'image'（图集/实况图）
+
+    实测 (2026-08): 图集/实况作品的元数据在**顶层 images 字段**
+    （aweme_type=0，不能依赖 aweme_type∈{2,68,150} 的开源假设）。
+    """
+    images = detail.get("images")
+    if isinstance(images, list) and images:
+        return "image"
+    return "video"
+
+
+def extract_image_urls(detail: dict) -> list[dict]:
+    """提取图集每张图片的无水印直链候选列表 + 实况图动态视频直链
+
+    返回 [{url, candidates, is_live, live_url}]。
+    candidates: 有序去重候选列表（下载时逐个尝试，CDN 镜像可能部分失效）。
+    实测字段优先级:
+      url_list 中 .jpeg/.jpg 镜像（兼容性最好，微信可直接发）
+      → url_list 其余镜像（通常 webp 无水印）
+      → download_url_list（带水印，兜底）
+    is_live=True 表示该 item 带 video 字段（实况图/动态图），
+    live_url 为其无水印动态视频直链（video.play_addr_h264/play_addr，
+    实测 download_addr 为带水印版，勿用）。
+    """
+    images = detail.get("images") or []
+    result: list[dict] = []
+    for item in images:
+        if not isinstance(item, dict):
+            continue
+        candidates: list[str] = []
+        url_list = item.get("url_list") or []
+        # 1) 优先 .jpeg/.jpg 镜像（同一文件的不同编码，质量相同但兼容性最好）
+        for u in url_list:
+            if isinstance(u, str) and re.search(r"\.jpe?g(?=[^a-z0-9]|$)", u.lower()):
+                candidates.append(u)
+        # 2) url_list 其余镜像（webp 无水印）
+        for u in url_list:
+            if isinstance(u, str) and u not in candidates:
+                candidates.append(u)
+        # 3) download_url_list（带水印，兜底）
+        for u in item.get("download_url_list") or []:
+            if isinstance(u, str) and u not in candidates:
+                candidates.append(u)
+        # 4) 其他兼容字段
+        if not candidates:
+            for k in ("download_url", "download_addr", "origin_image", "display_image"):
+                v = item.get(k)
+                if isinstance(v, dict) and v.get("url_list"):
+                    candidates.extend(v["url_list"])
+                    break
+                elif isinstance(v, str):
+                    candidates.append(v)
+                    break
+        if not candidates:
+            continue
+        candidates = [u.replace("http://", "https://") for u in candidates]
+        # 实况图动态视频：play_addr_h264 > play_addr（无水印）；download_addr 是水印版
+        live_url: str | None = None
+        video = item.get("video")
+        if isinstance(video, dict):
+            for key in ("play_addr_h264", "play_addr", "play_addr_lowbr"):
+                addr = video.get(key)
+                if isinstance(addr, dict) and addr.get("url_list"):
+                    live_url = addr["url_list"][0]
+                    break
+        result.append({
+            "url": candidates[0],
+            "candidates": candidates,
+            "is_live": bool(video),
+            "live_url": live_url.replace("http://", "https://") if live_url else None,
+        })
+    return result
+
+
+def infer_image_ext(url: str) -> str:
+    """从 URL 推断图片扩展名（含 CDN 路径中段后缀，如 ...:q75.webp?lk3s=...）"""
+    for ext in (".jpeg", ".jpg", ".png", ".webp", ".gif"):
+        if re.search(re.escape(ext) + r"(?=[^a-z0-9]|$)", url.lower()):
+            return ext
+    return ".jpg"
+
+
+def fix_image_ext(path: str) -> str:
+    """按文件头 magic bytes 修正扩展名（候选镜像可能 webp/jpeg 混用，URL 推断不可靠）
+
+    返回修正后的路径；无法识别或扩展名已正确时原样返回。
+    """
+    with open(path, "rb") as f:
+        head = f.read(12)
+    ext_map = [
+        (b"\xff\xd8\xff", ".jpg"),
+        (b"\x89PNG\r\n\x1a\n", ".png"),
+        (b"GIF8", ".gif"),
+    ]
+    real_ext = None
+    for magic, ext in ext_map:
+        if head.startswith(magic):
+            real_ext = ext
+            break
+    if real_ext is None and head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        real_ext = ".webp"
+    if not real_ext:
+        return path
+    cur_ext = os.path.splitext(path)[1].lower()
+    if cur_ext == real_ext:
+        return path
+    new_path = os.path.splitext(path)[0] + real_ext
+    if os.path.exists(new_path):
+        new_path = os.path.splitext(path)[0] + "_" + str(int(time.time())) + real_ext
+    os.rename(path, new_path)
+    return new_path
+
+
+async def download_video(url: str, path: str, s: aiohttp.ClientSession, min_size: int = 100 * 1024, expect_mp4: bool = True) -> int:
+    """下载视频/图片，加 Referer 防盗链；校验响应头 Content-Length 与最小大小
 
     min_size: 最小可接受字节数(默认 100KB)。抖音视频通常 >100KB，
               CDN 反爬返回的错误页/占位文件远小于此，可提前识别。
+    expect_mp4: True 时校验 MP4 文件头（ftyp box）；图片传 False。
     """
     headers = {
         "User-Agent": UA,
@@ -202,23 +317,35 @@ async def download_video(url: str, path: str, s: aiohttp.ClientSession, min_size
         if content_length is not None and size < content_length:
             os.remove(path)
             raise Exception(f"下载不完整 ({size}/{content_length} 字节)，已删除")
-        # 验证 MP4 文件头（ftyp box 位于字节 4-7）
-        with open(path, "rb") as f:
-            header = f.read(8)
-        if len(header) >= 8 and header[4:8] != b"ftyp" and not (path.endswith(".gif") or path.endswith(".webp")):
-            os.remove(path)
-            raise Exception("下载文件非有效视频（文件头非 MP4），CDN 可能返回了错误页面")
+        if expect_mp4:
+            # 验证 MP4 文件头（ftyp box 位于字节 4-7）
+            with open(path, "rb") as f:
+                header = f.read(8)
+            if len(header) >= 8 and header[4:8] != b"ftyp" and not (path.endswith(".gif") or path.endswith(".webp")):
+                os.remove(path)
+                raise Exception("下载文件非有效视频（文件头非 MP4），CDN 可能返回了错误页面")
         return size
 
 
-def safe_filename(author: str, desc: str, cache_dir: str) -> str:
-    """生成安全的文件名，冲突时自动追加时间戳"""
-    safe = re.sub(r'[^\w\u4e00-\u9fff-]', '_', f"{author}_{desc}")[:60]
-    filename = f"{safe}.mp4"
+def safe_filename(author: str, desc: str, cache_dir: str, suffix: str = ".mp4", index: int | None = None, live: bool = False) -> str:
+    """生成安全的文件名，冲突时自动追加时间戳
+
+    suffix: 文件扩展名（默认 .mp4；图片传 .jpg/.webp 等）
+    index: 图集第几张（多图时拼 {名}_{N}）
+    live: 实况图标记（拼 {名}_live_{N}）
+    """
+    # 只保留 中文字符/字母/数字/下划线/连字符，其余（含 U+115F 等不可见字符）替换为 _
+    safe = re.sub(r'[^\u4e00-\u9fffA-Za-z0-9_-]', '_', f"{author}_{desc}")[:60]
+    safe = safe.strip("_") or "douyin_work"  # 作者/标题为不可见字符时兜底
+    if live:
+        safe = f"{safe}_live_{index}"
+    elif index is not None:
+        safe = f"{safe}_{index}"
+    filename = f"{safe}{suffix}"
     path = os.path.join(cache_dir, filename)
     if os.path.exists(path):
         timestamp = int(time.time())
-        filename = f"{safe}_{timestamp}.mp4"
+        filename = f"{safe}_{timestamp}{suffix}"
         path = os.path.join(cache_dir, filename)
     return path
 
@@ -271,21 +398,72 @@ async def main():
             print(f"👤 作者: {author}", flush=True)
             print(f"📝 标题: {desc}", flush=True)
 
-            video_url = extract_play_url(detail)
-            print(f"📹 无水印直链: {video_url[:120]}...", flush=True)
+            media_type = detect_media_type(detail)
+            downloaded_paths: list[str] = []
 
-            # 生成安全文件名（冲突自动加时间戳）
-            path = safe_filename(author, desc, cache_dir)
+            if media_type == "video":
+                video_url = extract_play_url(detail)
+                print(f"📹 无水印直链: {video_url[:120]}...", flush=True)
 
-            async def _download():
-                return await download_video(video_url, path, s)
-            print("⬇️ 正在下载...", flush=True)
-            size = await retry_async(_download, retryable=is_retryable_http, ctx=" [下载]")
-            size_mb = size / 1024 / 1024
-            print(f"✅ 下载完成: {path} ({size_mb:.1f} MB)", flush=True)
+                path = safe_filename(author, desc, cache_dir)
+
+                async def _download():
+                    return await download_video(video_url, path, s)
+                print("⬇️ 正在下载...", flush=True)
+                size = await retry_async(_download, retryable=is_retryable_http, ctx=" [下载]")
+                size_mb = size / 1024 / 1024
+                print(f"✅ 下载完成: {path} ({size_mb:.1f} MB)", flush=True)
+                downloaded_paths.append(path)
+            else:
+                # 图集/实况图：逐张下载（静态图 + 实况动态视频）
+                images = extract_image_urls(detail)
+                if not images:
+                    raise ValueError("图集元数据解析失败，未找到图片直链")
+                live_count = sum(1 for it in images if it["is_live"])
+                print(f"🖼️ 检测到{'实况图' if live_count else '图集'}: {len(images)} 张", flush=True)
+                if live_count:
+                    print(f"  ⚡ {live_count} 张为实况图（含动态视频）", flush=True)
+                for idx, item in enumerate(images, start=1):
+                    ext = infer_image_ext(item["url"])
+                    path = safe_filename(author, desc, cache_dir, suffix=ext, index=idx, live=False)
+
+                    async def _download_img(candidates=item["candidates"], p=path):
+                        # 候选镜像逐个尝试（CDN 镜像可能部分失效，全挂才算失败）
+                        last_err: Exception | None = None
+                        for cand in candidates:
+                            try:
+                                return await download_video(cand, p, s, min_size=10 * 1024, expect_mp4=False)
+                            except Exception as e:
+                                last_err = e
+                                print(f"    ↪ 候选镜像失败，尝试下一个: {str(e)[:60]}", flush=True)
+                        raise last_err or Exception("所有候选镜像均失败")
+                    print(f"⬇️ 下载图片 {idx}/{len(images)}...", flush=True)
+                    try:
+                        size = await retry_async(_download_img, retryable=is_retryable_http, ctx=" [下载]")
+                        # 候选镜像可能 webp/jpeg 混用，按文件头修正扩展名
+                        path = fix_image_ext(path)
+                        print(f"✅ 图片 {idx}: {path} ({size/1024:.0f} KB)", flush=True)
+                        downloaded_paths.append(path)
+                    except Exception as e:
+                        print(f"⚠️ 图片 {idx} 下载失败: {e}", flush=True)
+
+                    # 实况图动态视频（方案 A）
+                    if item.get("live_url"):
+                        live_path = safe_filename(author, desc, cache_dir, suffix=".mp4", index=idx, live=True)
+
+                        async def _download_live(url=item["live_url"], p=live_path):
+                            return await download_video(url, p, s, min_size=10 * 1024, expect_mp4=True)
+                        print(f"⬇️ 下载实况视频 {idx}/{len(images)}...", flush=True)
+                        try:
+                            size = await retry_async(_download_live, retryable=is_retryable_http, ctx=" [下载]")
+                            print(f"✅ 实况 {idx}: {live_path} ({size/1024:.0f} KB)", flush=True)
+                            downloaded_paths.append(live_path)
+                        except Exception as e:
+                            print(f"⚠️ 实况视频 {idx} 下载失败: {e}", flush=True)
 
             # 输出文件路径（调用者负责复制到平台 allowlist 目录后再发送）
-            print(f"\nDOWNLOAD_PATH:{path}", flush=True)
+            for p in downloaded_paths:
+                print(f"\nDOWNLOAD_PATH:{p}", flush=True)
 
     except Exception as e:
         print(f"❌ 失败: {e}", flush=True)

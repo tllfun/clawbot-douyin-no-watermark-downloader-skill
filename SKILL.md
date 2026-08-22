@@ -1,32 +1,35 @@
 ---
 name: clawbot-douyin-no-watermark-downloader-skill
-description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video and send it back via MEDIA."
-version: 1.3.0
+description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video/image (图集/实况图) and send back via MEDIA."
+version: 2.1.0
 author: user
 platforms: [linux]
 metadata:
   hermes:
-    tags: [douyin, video, download, media]
+    tags: [douyin, video, image, download, media]
     related_skills: []
 ---
 
-# 抖音无水印视频下载 Skill
+# 抖音无水印视频/图片下载 Skill
 
 ## 触发条件
 
 用户发送的文本中包含抖音分享链接，格式如：
 - `https://v.douyin.com/xxxxx/`（短码支持连字符）
 - `https://www.douyin.com/video/xxxxx`
+- `https://www.douyin.com/note/xxxxx`（图集/实况图作品）
 - `https://www.iesdouyin.com/share/video/xxx/`
 
 ## 背景：原理与反爬现状（2026-08 实测）
 
 ### 核心原理
 
-1. 分享短链 → HTTP 302 → `https://www.iesdouyin.com/share/video/{aweme_id}/?...`（aweme_id 从 Location 提取）
+1. 分享短链 → HTTP 302 → `https://www.iesdouyin.com/share/{video|note}/{aweme_id}/?...`（aweme_id 从 Location 提取；**图集是 note 路径**）
 2. 视频元数据里**同时存在**无水印直链（`play_addr.url_list`）与水印直链（`download_addr`），指向不同 CDN 文件
 3. "去水印" = 取对 play_addr 直链下载，**不需要转码/不需要算法处理**
 4. Web API：`/aweme/v1/web/aweme/detail/?aweme_id=...` 返回完整元数据，需要 Cookie
+5. **图集/实况图作品**：元数据在**顶层 `images` 数组**（`aweme_type=0`，不能靠 aweme_type 判定）；每张图的静图直链在 item 的 `url_list`（webp/jpeg 镜像，无水印），带水印版在 `download_url_list`；item 带 `video` 字段（有 `play_addr`）即为**实况图/动态图**
+6. **API aid 参数**：`aid=6383` 才能返回图集/图文笔记内容（`aid=1128` 会过滤图片内容，返回 `filter_reason="images_base"`）——脚本默认用 6383，已正确
 
 ### 2026-08 实测反爬现状（curl 逐条验证过）
 
@@ -53,10 +56,11 @@ python3 <skill_dir>/scripts/douyin_download.py "<用户消息>" --output <平台
 ```
 
 脚本输出：
-- 视频元数据（作者、标题）
+- 作品元数据（作者、标题）
+- 类型（视频 / 图集 / 实况图）
 - 无水印直链
 - 下载路径
-- `DOWNLOAD_PATH:/path/to/video.mp4`（文件路径标记）
+- `DOWNLOAD_PATH:/path/to/file`（文件路径标记，**视频 1 个、图集每张图各 1 个**，逐行输出）
 
 ### 2. 平台适配（关键步骤）
 
@@ -74,7 +78,9 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 
 ### 3. 发送
 
-在回复中包含 `MEDIA:/path/to/file` 来发送视频文件。如果文件超过 20MB，建议先压缩（ffmpeg 压到 720p）再发送。
+- **视频**：在回复中包含 `MEDIA:/path/to/file` 发送。如果文件超过 20MB，建议先压缩（ffmpeg 压到 720p）再发送。
+- **图集**：每张图一个 `MEDIA:<路径>`（微信一次只能发一个附件，多张图逐条发送或打包）。
+- **实况图（动态图）**：v2.0.0 仅下载静态图，动态视频暂不下（后续版本支持）；发送前先转 JPEG 压缩（微信 iLink 拒 >2000px 或 >2MB 的 PNG，JPEG q90 <300KB 最稳）。
 
 ## 脚本
 
@@ -83,6 +89,17 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - `config/config.example.json` — 配置模板（**进 git**）：cp 一份改为 config.json 填入真实 Cookie 即可用
 - `references/douyin-2026-08-findings.md` — 完整实测记录（hellotik 逆向细节、各 API 返回原文、时间线、方案对比表）
 - `references/douyin-script-review-2026-08.md` — 已部署脚本代码审查（P1 健壮性弱点 + 逐条修复方案），下载失败报 JSONDecodeError 或"API 返回空数据"时先看这里；**P1/P2 已在 v1.3.0/v1.4.0 全部修复**
+
+## 存储与清理（pcs 与 3 天自动删除）
+
+**核心规则**：
+- **抖音下载的所有文件**（视频/图片/实况）默认放在 `~/.hermes/cache/images/`，**超过 3 天自动删除**（无例外）
+- **pcs = `~/picture/`**（用户约定的别名）：**永久保留目录，永不清理**——只有用户明确要求复制到 pcs 的文件才放这里
+- 下载流程：下载到 cache/images → 发送给用户 → **不主动移入 pcs**；用户说"放到 pcs/保留"时才 `mv` 过去
+
+**自动清理**：cronjob `pcs-autoclean`（每天 03:00）运行 `scripts/douyin_cleanup.py --days 3`，删除 cache/images 中超过 3 天的文件
+- 手动清理：`python3 ~/.hermes/scripts/douyin_cleanup.py --dry-run` 预览 / 不加 --dry-run 执行
+- **脚本内置安全护栏**：`--dir ~/picture` 会拒绝执行（pcs 永不清理）
 
 ## 依赖清单
 
@@ -119,8 +136,13 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 
 - 短链重定向用**移动端 UA**（如 iPhone Safari UA）更稳；桌面 UA 可能得到不同跳转
 - 短码含连字符（如 `ogbfp4Jj_H8`），提取正则必须是 `[\w-]+` 而非 `[\w]+`
-- aweme_id 从 302 Location 的 `/share/video/{id}/` 提取（正则 `share/video/(\d+)`）
+- aweme_id 从 302 Location 提取，正则 `/(?:video|note)/(\d+)`（**图集/实况图重定向到 `/share/note/{id}`**，只匹配 video 会解析失败）
+- 图集元数据在**顶层 `images`**（实测 aweme_type=0）；开源项目假设的 `image_post_info` 字段本次未出现，别依赖
+- 图片直链优先级实测：`url_list` 中 `.jpeg/.jpg` 镜像（兼容性最好）→ `url_list[0]`（通常 webp 无水印）→ `download_url_list[0]`（带水印兜底）
+- 图集 item 带 `video` 字段 = 实况图（动态图），有独立的 `play_addr` mp4 直链（当前版本不下载）
 - **MEDIA 发送要求文件在 `~/.hermes/cache/images/` 目录下**（iLink allowlist）；不要用 `videos/` 目录
+- 图片 URL 带签名参数（`lk3s=`/`x-expires=`），带 Referer 直下即可，无需处理签名
+- 作者名可能全是不可见字符（如 U+115F Hangul Filler），safe_filename 已过滤，文件名兜底为 `douyin_work`
 - 抖音 CDN 防盗链：下载请求必须带 `Referer: https://www.douyin.com/`，否则 403
 - **先 curl 验证当前反爬状态再动手**——抖音风控随版本升级，方案可能在数月后失效
 - 用户提供 Cookie 时：只需要 ttwid/msToken 等匿名值，**不要向用户索要登录态凭证**（sessionid 等），隐私边界
@@ -129,6 +151,23 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - 同一视频重复下载已自动追加时间戳避免冲突；如仍需强制覆盖，可先手动删旧文件
 
 ## Changelog
+
+### v2.1.0 (2026-08-20) — 实况图动态视频下载（方案 A）
+
+- **实况视频下载**：`extract_image_urls()` 新增 `live_url` 字段——从 item.video 提取无水印动态视频直链（`play_addr_h264` > `play_addr` > `play_addr_lowbr`；实测 `download_addr` 是带水印版，勿用）
+- **main() 双文件输出**：实况图作品同时下载静态图（`{名}_{N}.jpg`）+ 动态视频（`{名}_live_{N}.mp4`），分别输出 DOWNLOAD_PATH
+- **LSP 修复**：`extract_image_urls` 中 video 条件表达式改显式 isinstance 判断，消除 Pyright reportOptionalMemberAccess 告警
+- **实测验证**：静态图 161KB jpeg + 实况视频 193KB mp4（`file` 确认 ISO Media/MP4 有效）；视频链路回归通过
+
+### v2.0.0 (2026-08-20) — 支持图集/实况图（跨大版本）
+
+- **新增图片支持**：`detect_media_type()` 判定视频/图集（顶层 `images` 字段，实测 aweme_type=0 不可靠）；`extract_image_urls()` 提取每张图直链（优先级 jpeg 镜像 → url_list[0] → download_url_list 兜底）；`infer_image_ext()` 从 CDN URL 推断扩展名
+- **链接解析兼容 note**：短链重定向正则 `/(?:video|note)/(\d+)`，支持图集/实况图作品的 `/share/note/{id}` 路径；`extract_url` 新增 `/note/\d+` 长链格式
+- **下载校验参数化**：`download_video` 新增 `expect_mp4` 参数（图片跳过 ftyp 校验）+ `min_size` 图片档 10KB
+- **文件名加固**：safe_filename 新增 suffix/index/live 参数；过滤不可见字符（U+115F 等），作者/标题为空时兜底 `douyin_work`
+- **多文件输出**：图集逐张下载，每张输出一个 `DOWNLOAD_PATH:` 行
+- **实况图识别**：item 带 `video` 字段标记为实况图（动态图），v2.0.0 仅下载静态图并提示
+- **开源方案调研**（jiji262/douyin-downloader 9.4k⭐、JoeanAmier/TikTokDownloader 15.4k⭐、putyy/res-downloader 19.3k⭐）：实测发现开源假设的 `image_post_info`/`aweme_type∈{2,68,150}` 字段与真实 API 不符，以实测为准
 
 ### v1.4.1 (2026-08-20) — 移除向后兼容
 
@@ -174,10 +213,11 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 ## 已知限制
 
 - Cookie 有效期不定（数周至数月），失效后需重新从浏览器复制
-- 当前仅支持公开视频，不支持私密/关注可见视频
+- 当前仅支持公开作品，不支持私密/关注可见作品
 - 平台适配依赖：发送文件需复制到对应平台的 allowlist 目录（如 Hermes 微信 iLink 需 `~/.hermes/cache/images/`）
 - 微信 iLink 视频大小限制未完全明确，超 20MB 建议压缩
+- 图集多图下载时逐张串行，单张失败不影响其他（输出 ⚠️ 提示）
 
 ## 待办 (TODO)
 
-- [ ] **ffprobe 解码校验**：目前下载校验靠 Content-Length 对比 + ftyp 文件头 + 100KB 最小大小阈值。CDN 若返回带合法 ftyp 头的占位假视频（几 KB 打不开的死视频），现有校验无法识别。最严做法是下载后调 `ffprobe`（`ffprobe -v error -show_entries format=duration -of csv`）验证真能解码。代价：引入外部二进制依赖，且每次下载多一次子进程调用。等有需求场景再实现。
+- [ ] **ffprobe 解码校验**：目前下载校验靠 Content-Length 对比 + ftyp 文件头 + 最小大小阈值。CDN 若返回带合法 ftyp 头的占位假视频（几 KB 打不开的死视频），现有校验无法识别。最严做法是下载后调 `ffprobe`（`ffprobe -v error -show_entries format=duration -of csv`）验证真能解码。代价：引入外部二进制依赖，且每次下载多一次子进程调用。等有需求场景再实现。
