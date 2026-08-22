@@ -76,17 +76,25 @@ def is_retryable_http(e: Exception) -> bool:
 
 
 def extract_url(text: str) -> str | None:
-    """从文本中提取抖音链接"""
+    """从文本中提取抖音链接（支持作品链接与用户主页链接）"""
     for p in [
         r'https?://v\.douyin\.com/[\w-]+',
         r'https?://www\.douyin\.com/(?:video|note)/\d+',
-        r'https?://www\.iesdouyin\.com/share/(?:video|note)/\d+',
-        r'https?://www\.douyin\.com/share/(?:video|note)/\d+',
+        r'https?://www\.iesdouyin\.com/share/(?:video|note|user)/\w+',
+        r'https?://www\.douyin\.com/share/(?:video|note|user)/\w+',
     ]:
         m = re.search(p, text)
         if m:
             return m.group(0)
     return None
+
+
+def detect_link_type(url: str) -> str:
+    """判断链接类型: 'user'（用户主页）或 'work'（视频/图集作品）"""
+    # 用户主页：路径含 /user/ 或重定向目标含 sec_uid
+    if re.search(r'/user/\w+', url):
+        return 'user'
+    return 'work'
 
 
 async def get_aweme_id(url: str, s: aiohttp.ClientSession) -> str:
@@ -102,6 +110,80 @@ async def get_aweme_id(url: str, s: aiohttp.ClientSession) -> str:
     if m:
         return m.group(1)
     raise ValueError(f"无法提取 aweme_id，location: {location}")
+
+
+async def extract_sec_uid(url: str, s: aiohttp.ClientSession) -> str:
+    """从用户主页分享链接提取 sec_uid（短链重定向后从 /user/{sec_uid} 提取）"""
+    async with s.get(url, headers={"User-Agent": UA}, allow_redirects=False, timeout=10) as resp:
+        if 300 <= resp.status < 400 and "Location" in resp.headers:
+            location = resp.headers["Location"]
+        else:
+            async with s.get(url, headers={"User-Agent": UA}, timeout=10) as r2:
+                location = str(r2.url)
+    # 从 /share/user/{sec_uid} 或 URL 参数 sec_uid=... 提取
+    m = re.search(r'/user/(\w[\w.-]+)', location)
+    if m:
+        return m.group(1)
+    m = re.search(r'sec_uid=([^&]+)', location)
+    if m:
+        return m.group(1)
+    raise ValueError(f"无法提取 sec_uid，location: {location}")
+
+
+async def get_user_profile(sec_uid: str, s: aiohttp.ClientSession) -> dict:
+    """调抖音 API 获取用户主页信息"""
+    cfg = load_config()
+    if not cfg["cookie"]:
+        raise ValueError("Cookie 缺失 — 请检查 config/config.json")
+
+    api_url = f"https://www.douyin.com/aweme/v1/web/user/profile/other/?device_platform=webapp&aid=6383&sec_user_id={sec_uid}"
+    headers = {
+        "User-Agent": UA,
+        "Referer": "https://www.douyin.com/",
+        "Cookie": load_config()["cookie"],
+    }
+    async with s.get(api_url, headers=headers, timeout=15) as resp:
+        if resp.status != 200:
+            hints = {
+                419: "Cookie 已过期",
+                403: "触发风控",
+                404: "用户不存在或已注销",
+            }
+            hint = hints.get(resp.status, "")
+            raise ValueError(f"抖音用户 API 返回 HTTP {resp.status}（期望 200）{hint}".strip())
+        raw = await resp.text()
+        data = json.loads(raw)
+    user = data.get("user")
+    if not user:
+        raise ValueError(f"用户 API 返回空数据: {json.dumps(data, ensure_ascii=False)[:200]}")
+    return user
+
+
+def print_user_profile(user: dict):
+    """格式化输出用户信息"""
+    nickname = user.get("nickname", "unknown")
+    unique_id = user.get("unique_id") or user.get("short_id", "")
+    uid = user.get("uid", "")
+    sec_uid = user.get("sec_uid", "")
+    signature = (user.get("signature") or "(无签名)").strip()
+    gender_map = {0: "未设置", 1: "男", 2: "女"}
+    gender = gender_map.get(user.get("gender", 0), "未知")
+    ip_location = user.get("ip_location") or "未知"
+    enterprise = user.get("enterprise_verify_reason") or "无"
+    avatar = user.get("avatar_larger", {}).get("url_list", [""])[0]
+
+    print(f"👤 昵称: {nickname}")
+    print(f"🔖 抖音号: {unique_id}")
+    print(f"🆔 UID: {uid}")
+    print(f"📝 签名: {signature}")
+    print(f"⚧  性别: {gender}")
+    print(f"📍 IP属地: {ip_location}")
+    print(f"🏢 企业认证: {enterprise}")
+    print(f"📹 作品数: {user.get('aweme_count', 0)}")
+    print(f"❤️  获赞: {user.get('total_favorited', 0)}")
+    print(f"👀 关注: {user.get('following_count', 0)}")
+    print(f"👥 粉丝: {user.get('follower_count', 0)}")
+    print(f"🖼️ 头像: {avatar}")
 
 
 async def get_video_info(aweme_id: str, s: aiohttp.ClientSession) -> dict:
@@ -385,6 +467,32 @@ async def main():
 
     try:
         async with aiohttp.ClientSession() as s:
+            # 判断链接类型：直接是 /share/user/ 或重定向后是 /user/ 都走用户主页流程
+            link_type = detect_link_type(url)
+            if link_type == "work" and re.search(r'v\.douyin\.com', url):
+                # 短链需要先解析重定向目标
+                async with s.get(url, headers={"User-Agent": UA}, allow_redirects=False, timeout=10) as resp:
+                    if 300 <= resp.status < 400 and "Location" in resp.headers:
+                        target = resp.headers["Location"]
+                    else:
+                        async with s.get(url, headers={"User-Agent": UA}, timeout=10) as r2:
+                            target = str(r2.url)
+                if "/user/" in target:
+                    link_type = "user"
+
+            if link_type == "user":
+                async def _get_sec_uid():
+                    return await extract_sec_uid(url, s)
+                sec_uid = await retry_async(_get_sec_uid, retryable=is_retryable_http, ctx=" [用户解析]")
+                print(f"📌 sec_uid: {sec_uid}", flush=True)
+
+                async def _fetch_profile():
+                    return await get_user_profile(sec_uid, s)
+                user = await retry_async(_fetch_profile, retryable=is_retryable_http, ctx=" [用户API]")
+                print_user_profile(user)
+                print("\n✅ 用户信息获取成功（仅文本信息，不下载文件）", flush=True)
+                sys.exit(0)
+
             async def _get_id():
                 return await get_aweme_id(url, s)
             aweme_id = await retry_async(_get_id, retryable=is_retryable_http, ctx=" [短链解析]")
