@@ -159,16 +159,48 @@ async def get_user_profile(sec_uid: str, s: aiohttp.ClientSession) -> dict:
     return user
 
 
-# ====== X-Bogus 签名（作品列表 API 需要，惰性初始化） ======
-# 签名算法来源: douyin-tiktok-scraper 库（Evil0ctal/Douyin_TikTok_Download_API）内置的 X-Bogus.js
-# 不复制 JS 进本仓库（public），运行时从已安装库读取；未安装时给清晰提示
+# ====== a_bogus / X-Bogus 签名（作品列表 API 需要，惰性初始化） ======
+# a_bogus: 2024+ 抖音 web 端签名（F2 项目 Apache 2.0，纯 Python + gmssl，无 Node 依赖）
+#   文件来源: ~/.hermes/scripts/abogus.py 或 skill scripts/ 下的 abogus.py（不复制进 public 仓库）
+# X-Bogus: 2023 旧算法（douyin-tiktok-scraper 库内置 X-Bogus.js，需 execjs + Node）
+# 实测 (2026-08): 翻页关键在**登录态 Cookie**（sessionid），两者在登录态下均能翻页
+_ABOGUS_MOD = None
+_ABOGUS_ERROR = None
 _XBOGUS_CTX = None
 _XBOGUS_ERROR = None
-_XBOGUS_UA = UA
+
+
+def _load_abogus():
+    """惰性加载 a_bogus 纯 Python 实现（优先级: 脚本同目录 > ~/.hermes/scripts）"""
+    global _ABOGUS_MOD, _ABOGUS_ERROR
+    if _ABOGUS_MOD is not None or _ABOGUS_ERROR is not None:
+        if _ABOGUS_ERROR:
+            raise _ABOGUS_ERROR
+        return _ABOGUS_MOD
+    import importlib.util as _ilu
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), "abogus.py"),
+        os.path.expanduser("~/.hermes/scripts/abogus.py"),
+    ]
+    mod_path = next((p for p in candidates if os.path.exists(p)), None)
+    if not mod_path:
+        _ABOGUS_ERROR = ImportError(
+            "缺少 abogus.py（a_bogus 签名）：请从 F2 项目 https://github.com/Johnserf-Seed/f2 的 "
+            "f2/utils/abogus.py 复制到 ~/.hermes/scripts/abogus.py（Apache 2.0 许可证）"
+        )
+        raise _ABOGUS_ERROR
+    try:
+        _spec = _ilu.spec_from_file_location("abogus_sig", mod_path)
+        _ABOGUS_MOD = _ilu.module_from_spec(_spec)
+        _spec.loader.exec_module(_ABOGUS_MOD)
+    except Exception as e:
+        _ABOGUS_ERROR = RuntimeError(f"abogus.py 加载失败: {e}")
+        raise _ABOGUS_ERROR
+    return _ABOGUS_MOD
 
 
 def _get_xbogus_ctx():
-    """惰性编译 X-Bogus.js（execjs 编译约 1s，缓存复用）"""
+    """惰性编译 X-Bogus.js（execjs 编译约 1s，缓存复用；fallback 用）"""
     global _XBOGUS_CTX, _XBOGUS_ERROR
     if _XBOGUS_CTX is not None or _XBOGUS_ERROR is not None:
         if _XBOGUS_ERROR:
@@ -199,10 +231,20 @@ def _get_xbogus_ctx():
 
 
 def sign_url(url: str) -> str:
-    """给 API URL 追加 X-Bogus 签名参数（仅作品列表/列表类 API 需要）"""
+    """给 API URL 追加签名参数（作品列表/列表类 API 需要）
+
+    首选 a_bogus（2024+ 新算法，纯 Python），失败回退 X-Bogus（2023 旧算法）。
+    实测翻页关键在登录态 Cookie，签名算法两者均可。
+    """
     query = urllib.parse.urlparse(url).query
-    xbogus = _get_xbogus_ctx().call("sign", query, _XBOGUS_UA)
-    return url + "&X-Bogus=" + xbogus
+    try:
+        ab = _load_abogus().ABogus(user_agent=UA)
+        a_bogus = ab.generate_abogus(query)[1]
+        return url + "&a_bogus=" + a_bogus
+    except Exception as e:
+        print(f"⚠️ a_bogus 签名失败({e})，回退 X-Bogus", file=sys.stderr)
+        xbogus = _get_xbogus_ctx().call("sign", query, UA)
+        return url + "&X-Bogus=" + xbogus
 
 
 async def get_user_posts(sec_uid: str, s: aiohttp.ClientSession, max_pages: int = 50, count: int = 20) -> list[dict]:

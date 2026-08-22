@@ -1,7 +1,7 @@
 ---
 name: clawbot-douyin-no-watermark-downloader-skill
 description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video/image (图集/实况图) and send back via MEDIA."
-version: 2.3.0
+version: 2.4.0
 author: user
 platforms: [linux]
 metadata:
@@ -154,6 +154,14 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - 同一视频重复下载已自动追加时间戳避免冲突；如仍需强制覆盖，可先手动删旧文件
 
 ## Changelog
+
+### v2.4.0 (2026-08-23) — a_bogus 签名 + 登录态翻页
+
+- **a_bogus 签名**：`sign_url` 首选 a_bogus（F2 项目 Apache 2.0 纯 Python + gmssl，无 Node 依赖），失败回退 X-Bogus；文件从 `~/.hermes/scripts/abogus.py` 或 skill scripts/ 加载（**不复制进 public 仓库**）
+- **登录态 Cookie 翻页**：实测**翻页关键在登录态 Cookie**（sessionid），签名算法新旧均可；章鱼哥推文（6085 作品）实测翻 32 页拿到 **631 条唯一作品**，逐页新内容无重复
+- **config.json 结构**：登录态 Cookie 字段多（65 个），嵌套 dict 直接存 k=v；注意过滤复制时夹带的空 key 垃圾段（`;=douyin.com`）
+- **实测记录**：匿名 Cookie + 任意签名 → 仅第一页 18-20 条（翻页返回空/重复）；登录态 + a_bogus/X-Bogus → 翻页畅通
+- **已知边界**：第 33 页起返回空列表但 has_more=1（服务端对单会话翻页深度有限制，631 条后中断）
 
 ### v2.3.0 (2026-08-22) — 作品列表获取（X-Bogus 签名）
 
