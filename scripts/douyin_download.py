@@ -289,15 +289,17 @@ async def get_user_posts(sec_uid: str, s: aiohttp.ClientSession, max_pages: int 
     return all_posts
 
 
-def print_user_posts(posts: list[dict]):
-    """格式化输出作品列表"""
+def print_user_posts(posts: list[dict], max_print: int = 20):
+    """格式化输出作品列表（仅打印前 max_print 条摘要，完整清单由 export_posts_csv 导出）"""
     if not posts:
         print("\n📭 该用户暂无公开作品")
         return
-    print(f"\n📹 最近作品列表（共 {len(posts)} 条，按时间倒序）:")
+    total = len(posts)
+    shown = min(total, max_print)
+    print(f"\n📹 最近作品列表（共 {total} 条，展示前 {shown} 条，按时间倒序）:")
     print("-" * 60)
     import datetime as _dt
-    for i, a in enumerate(posts, 1):
+    for i, a in enumerate(posts[:max_print], 1):
         aweme_id = a.get("aweme_id", "")
         desc = (a.get("desc") or "(无标题)")[:50].replace("\n", " ")
         ts = a.get("create_time") or 0
@@ -309,6 +311,41 @@ def print_user_posts(posts: list[dict]):
         print(f"   发布时间: {t_str} | 点赞:{st.get('digg_count', 0)} 评论:{st.get('comment_count', 0)} "
               f"收藏:{st.get('collect_count', 0)} 分享:{st.get('share_count', 0)}")
         print(f"   链接: https://www.douyin.com/video/{aweme_id}")
+    if total > shown:
+        print(f"...\n（其余 {total - shown} 条见完整清单文件）")
+
+
+def export_posts_csv(posts: list[dict], author: str, cache_dir: str) -> str:
+    """导出作品完整清单为 CSV（utf-8-sig 编码，Excel 直接打开不乱码）
+
+    返回文件路径；空列表时返回 None。
+    """
+    if not posts:
+        return ""
+    import csv
+    import datetime as _dt
+    safe = re.sub(r'[^\u4e00-\u9fffA-Za-z0-9_-]', '_', author)[:30]
+    safe = safe.strip("_") or "douyin_user"
+    filename = f"{safe}_作品清单_{time.strftime('%Y%m%d_%H%M')}.csv"
+    path = os.path.join(cache_dir, filename)
+    with open(path, "w", newline="", encoding="utf-8-sig") as f:
+        w = csv.writer(f)
+        w.writerow(["序号", "标题", "类型", "发布时间", "点赞", "评论", "收藏", "分享", "链接"])
+        for i, a in enumerate(posts, 1):
+            aweme_id = a.get("aweme_id", "")
+            desc = (a.get("desc") or "(无标题)").replace("\n", " ").replace("\r", " ")
+            ts = a.get("create_time") or 0
+            t_str = _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "未知"
+            st = a.get("statistics") or {}
+            n_images = len(a.get("images") or [])
+            media = f"图集{n_images}张" if n_images else "视频"
+            w.writerow([
+                i, desc, media, t_str,
+                st.get("digg_count", 0), st.get("comment_count", 0),
+                st.get("collect_count", 0), st.get("share_count", 0),
+                f"https://www.douyin.com/video/{aweme_id}",
+            ])
+    return path
 
 
 def print_user_profile(user: dict):
@@ -643,12 +680,17 @@ async def main():
                 user = await retry_async(_fetch_profile, retryable=is_retryable_http, ctx=" [用户API]")
                 print_user_profile(user)
 
-                # 作品列表（需要 X-Bogus 签名；失败不影响主页信息输出）
+                # 作品列表（需要签名；失败不影响主页信息输出）
                 try:
                     async def _fetch_posts():
                         return await get_user_posts(sec_uid, s)
                     posts = await retry_async(_fetch_posts, retryable=is_retryable_http, ctx=" [作品列表]")
                     print_user_posts(posts)
+                    # 完整清单导出 CSV（MEDIA 发送用）
+                    csv_path = export_posts_csv(posts, user.get("nickname", "douyin_user"), cache_dir)
+                    if csv_path:
+                        print(f"\n📄 完整作品清单: {csv_path}", flush=True)
+                        print(f"DOWNLOAD_PATH:{csv_path}", flush=True)
                 except Exception as e:
                     print(f"\n⚠️ 作品列表获取失败（主页信息不受影响）: {e}", flush=True)
 
