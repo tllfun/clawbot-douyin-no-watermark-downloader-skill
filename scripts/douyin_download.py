@@ -4,7 +4,7 @@
 不依赖 douyin-tiktok-scraper 库，只依赖 aiohttp
 用法：python3 douyin_download.py <链接或文本>
 """
-import asyncio, json, os, re, sys, html, time
+import asyncio, json, os, re, sys, html, time, urllib.parse
 import aiohttp
 
 # ====== 配置 ======
@@ -157,6 +157,116 @@ async def get_user_profile(sec_uid: str, s: aiohttp.ClientSession) -> dict:
     if not user:
         raise ValueError(f"用户 API 返回空数据: {json.dumps(data, ensure_ascii=False)[:200]}")
     return user
+
+
+# ====== X-Bogus 签名（作品列表 API 需要，惰性初始化） ======
+# 签名算法来源: douyin-tiktok-scraper 库（Evil0ctal/Douyin_TikTok_Download_API）内置的 X-Bogus.js
+# 不复制 JS 进本仓库（public），运行时从已安装库读取；未安装时给清晰提示
+_XBOGUS_CTX = None
+_XBOGUS_ERROR = None
+_XBOGUS_UA = UA
+
+
+def _get_xbogus_ctx():
+    """惰性编译 X-Bogus.js（execjs 编译约 1s，缓存复用）"""
+    global _XBOGUS_CTX, _XBOGUS_ERROR
+    if _XBOGUS_CTX is not None or _XBOGUS_ERROR is not None:
+        if _XBOGUS_ERROR:
+            raise _XBOGUS_ERROR
+        return _XBOGUS_CTX
+    import execjs
+    # 查找 X-Bogus.js：优先 site-packages 中的 douyin_tiktok_scraper，其次 skill scripts 目录
+    candidates = []
+    try:
+        import douyin_tiktok_scraper as _dts
+        candidates.append(os.path.join(os.path.dirname(_dts.__file__), "X-Bogus.js"))
+    except ImportError:
+        pass
+    candidates.append(os.path.join(os.path.dirname(os.path.abspath(__file__)), "X-Bogus.js"))
+    js_path = next((p for p in candidates if os.path.exists(p)), None)
+    if not js_path:
+        _XBOGUS_ERROR = ImportError(
+            "缺少 X-Bogus.js：请先 pip install douyin-tiktok-scraper "
+            "（或把 X-Bogus.js 放到 scripts/ 目录）"
+        )
+        raise _XBOGUS_ERROR
+    try:
+        _XBOGUS_CTX = execjs.compile(open(js_path).read())
+    except Exception as e:
+        _XBOGUS_ERROR = RuntimeError(f"X-Bogus.js 编译失败（需 Node.js 运行时）: {e}")
+        raise _XBOGUS_ERROR
+    return _XBOGUS_CTX
+
+
+def sign_url(url: str) -> str:
+    """给 API URL 追加 X-Bogus 签名参数（仅作品列表/列表类 API 需要）"""
+    query = urllib.parse.urlparse(url).query
+    xbogus = _get_xbogus_ctx().call("sign", query, _XBOGUS_UA)
+    return url + "&X-Bogus=" + xbogus
+
+
+async def get_user_posts(sec_uid: str, s: aiohttp.ClientSession, max_pages: int = 50, count: int = 20) -> list[dict]:
+    """获取用户全部作品列表（分页拉取），返回 aweme_list
+
+    - 需要 X-Bogus 签名（2026-08 实测无签名返回空/11110 shark_fail）
+    - max_pages 防死循环上限；has_more=0 或拉到空列表即停
+    """
+    headers = {
+        "User-Agent": UA,
+        "Referer": "https://www.douyin.com/",
+        "Cookie": load_config()["cookie"],
+        "accept-encoding": "gzip, deflate, br",
+    }
+    all_posts: list[dict] = []
+    max_cursor = 0
+    for page in range(max_pages):
+        api_url = (
+            f"https://www.douyin.com/aweme/v1/web/aweme/post/?device_platform=webapp&aid=6383"
+            f"&sec_user_id={sec_uid}&count={count}&max_cursor={max_cursor}"
+            f"&locate_query=false&publish_video_strategy_type=2"
+        )
+        try:
+            async with s.get(sign_url(api_url), headers=headers, timeout=15) as resp:
+                if resp.status != 200:
+                    raise ValueError(f"作品列表 API 返回 HTTP {resp.status}")
+                raw = await resp.text()
+                if not raw.strip():
+                    raise ValueError("作品列表 API 返回空响应（签名可能已失效，需更新 X-Bogus.js）")
+                data = json.loads(raw)
+        except Exception as e:
+            # 分页中途失败：保留已拉取的部分，提示中断位置
+            if all_posts:
+                raise ValueError(f"{e}（已获取 {len(all_posts)} 条后中断）")
+            raise
+        posts = data.get("aweme_list") or []
+        all_posts.extend(posts)
+        if not data.get("has_more") or not posts:
+            break
+        max_cursor = data.get("max_cursor") or 0
+        await asyncio.sleep(0.5)  # 分页节流，避免触发风控
+    return all_posts
+
+
+def print_user_posts(posts: list[dict]):
+    """格式化输出作品列表"""
+    if not posts:
+        print("\n📭 该用户暂无公开作品")
+        return
+    print(f"\n📹 最近作品列表（共 {len(posts)} 条，按时间倒序）:")
+    print("-" * 60)
+    import datetime as _dt
+    for i, a in enumerate(posts, 1):
+        aweme_id = a.get("aweme_id", "")
+        desc = (a.get("desc") or "(无标题)")[:50].replace("\n", " ")
+        ts = a.get("create_time") or 0
+        t_str = _dt.datetime.fromtimestamp(ts).strftime("%Y-%m-%d %H:%M") if ts else "未知"
+        st = a.get("statistics") or {}
+        n_images = len(a.get("images") or [])
+        media = f"图集{n_images}张" if n_images else "视频"
+        print(f"{i}. [{media}] {desc}")
+        print(f"   发布时间: {t_str} | 点赞:{st.get('digg_count', 0)} 评论:{st.get('comment_count', 0)} "
+              f"收藏:{st.get('collect_count', 0)} 分享:{st.get('share_count', 0)}")
+        print(f"   链接: https://www.douyin.com/video/{aweme_id}")
 
 
 def print_user_profile(user: dict):
@@ -490,6 +600,16 @@ async def main():
                     return await get_user_profile(sec_uid, s)
                 user = await retry_async(_fetch_profile, retryable=is_retryable_http, ctx=" [用户API]")
                 print_user_profile(user)
+
+                # 作品列表（需要 X-Bogus 签名；失败不影响主页信息输出）
+                try:
+                    async def _fetch_posts():
+                        return await get_user_posts(sec_uid, s)
+                    posts = await retry_async(_fetch_posts, retryable=is_retryable_http, ctx=" [作品列表]")
+                    print_user_posts(posts)
+                except Exception as e:
+                    print(f"\n⚠️ 作品列表获取失败（主页信息不受影响）: {e}", flush=True)
+
                 print("\n✅ 用户信息获取成功（仅文本信息，不下载文件）", flush=True)
                 sys.exit(0)
 
