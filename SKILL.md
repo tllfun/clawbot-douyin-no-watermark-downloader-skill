@@ -1,7 +1,7 @@
 ---
 name: clawbot-douyin-no-watermark-downloader-skill
 description: "Use when user sends a Douyin (抖音) share link. Parse, download watermark-free video/image (图集/实况图) and send back via MEDIA."
-version: 2.1.0
+version: 2.2.0
 author: user
 platforms: [linux]
 metadata:
@@ -19,6 +19,7 @@ metadata:
 - `https://www.douyin.com/video/xxxxx`
 - `https://www.douyin.com/note/xxxxx`（图集/实况图作品）
 - `https://www.iesdouyin.com/share/video/xxx/`
+- `https://www.iesdouyin.com/share/user/{sec_uid}`（**用户主页**：v2.2.0+ 仅获取主页信息文本，不下载文件）
 
 ## 背景：原理与反爬现状（2026-08 实测）
 
@@ -151,6 +152,13 @@ python3 scripts/douyin_download.py "<链接>" -o ~/.hermes/cache/images
 - 同一视频重复下载已自动追加时间戳避免冲突；如仍需强制覆盖，可先手动删旧文件
 
 ## Changelog
+
+### v2.2.0 (2026-08-22) — 用户主页信息获取
+
+- **新增用户主页支持**：`extract_url` 匹配 `/share/user/` 链接；`detect_link_type` 区分 user/work（短链先解析重定向目标再判断）
+- **新增 API**：`extract_sec_uid`（从重定向 Location 提取 sec_uid，支持 `/user/{sec_uid}` 与 `sec_uid=` 参数兜底）；`get_user_profile` 调 `/aweme/v1/web/user/profile/other/`（aid=6383 + Cookie，实测可通）
+- **输出**：`print_user_profile` 打印昵称/抖音号/UID/签名/性别/IP属地/企业认证/作品数/获赞/关注/粉丝/头像直链；用户主页**只输出文本信息，不下载文件**
+- **实测**：短链 `v.douyin.com` 重定向到 `/share/user/` 走用户流程；视频/图集流程回归通过（候选镜像 403 自动切换）
 
 ### v2.1.0 (2026-08-20) — 实况图动态视频下载（方案 A）
 
